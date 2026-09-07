@@ -6,7 +6,8 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 export function createScene(host:HTMLDivElement,getProgress:()=>number){
  const scene=new THREE.Scene();
  const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true,powerPreference:'high-performance'});
- renderer.setPixelRatio(Math.min(window.devicePixelRatio,2.5));
+ const mobile=window.matchMedia('(pointer: coarse)').matches;
+ renderer.setPixelRatio(Math.min(window.devicePixelRatio,mobile?1.5:2.5));
  renderer.setClearColor(0x111111,0);renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.05;
  host.appendChild(renderer.domElement);renderer.domElement.setAttribute('aria-label','3D-MacBook Pro öffnet sich beim Scrollen');renderer.domElement.setAttribute('role','img');
  const camera=new THREE.PerspectiveCamera(36,1,.1,100);
@@ -83,9 +84,35 @@ export function createScene(host:HTMLDivElement,getProgress:()=>number){
  plate(6.97,4.39,.12,.15,metal,hinge,false,2.21);
  const bezelMaterial=new THREE.MeshBasicMaterial({color:0x000000,toneMapped:false});
  plate(6.83,4.27,.018,.12,bezelMaterial,hinge,false,2.22,.072);
- const screenCanvas=document.createElement('canvas');const textureScale=renderer.capabilities.maxTextureSize>=3200?2:1;screenCanvas.width=1600*textureScale;screenCanvas.height=1000*textureScale;const ctx=screenCanvas.getContext('2d')!;ctx.scale(textureScale,textureScale);
+ const screenCanvas=document.createElement('canvas');const textureScale=!mobile&&renderer.capabilities.maxTextureSize>=3200?2:1;screenCanvas.width=1600*textureScale;screenCanvas.height=1000*textureScale;const ctx=screenCanvas.getContext('2d')!;ctx.scale(textureScale,textureScale);
  const screenTex=new THREE.CanvasTexture(screenCanvas);screenTex.colorSpace=THREE.SRGBColorSpace;screenTex.anisotropy=renderer.capabilities.getMaxAnisotropy();
- const screen=new THREE.Mesh(new THREE.PlaneGeometry(6.62,4.12),new THREE.MeshBasicMaterial({map:screenTex,toneMapped:false}));screen.position.set(0,2.24,.086);hinge.add(screen);
+ const screen=new THREE.Mesh<THREE.PlaneGeometry,THREE.Material>(new THREE.PlaneGeometry(6.62,4.12),new THREE.MeshBasicMaterial({map:screenTex,toneMapped:false}));screen.position.set(0,2.24,.086);hinge.add(screen);
+ const pages=Array.from({length:3},()=>{
+  const canvas=document.createElement('canvas');canvas.width=screenCanvas.width;canvas.height=screenCanvas.height;
+  const texture=new THREE.CanvasTexture(canvas);texture.colorSpace=THREE.SRGBColorSpace;
+  texture.generateMipmaps=false;texture.minFilter=THREE.LinearFilter;
+  return texture;
+ });
+ const displayMaterial=new THREE.ShaderMaterial({toneMapped:false,uniforms:{
+  first:{value:pages[0]},second:{value:pages[1]},third:{value:pages[2]},page:{value:0},crop:{value:new THREE.Vector2(1,1)}
+ },vertexShader:'varying vec2 vUv; void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}',fragmentShader:`
+  uniform sampler2D first,second,third;
+  uniform float page;
+  uniform vec2 crop;
+  varying vec2 vUv;
+  void main(){
+   vec2 local=(vUv-0.5)/crop+0.5;
+   if(local.x<0.0||local.x>1.0||local.y<0.0||local.y>1.0){gl_FragColor=vec4(0.00605,0.00651,0.00802,1.0);}
+   else{
+    float position=clamp(page+1.0-local.y,0.0,2.999999);
+    vec2 sampleUv=vec2(vUv.x,(1.0-fract(position)-0.5)*crop.y+0.5);
+    if(position<1.0)gl_FragColor=texture2D(first,sampleUv);
+    else if(position<2.0)gl_FragColor=texture2D(second,sampleUv);
+    else gl_FragColor=texture2D(third,sampleUv);
+   }
+   #include <colorspace_fragment>
+  }`});
+ screen.material.dispose();screen.material=displayMaterial;
  const notchMaterial=new THREE.MeshBasicMaterial({color:0x000000,toneMapped:false});
  makeBox(.72,.135,.012,.02,notchMaterial,hinge,0,4.255,.098);
  // Low-reflection display glass catches light only at oblique viewing angles.
@@ -135,7 +162,20 @@ export function createScene(host:HTMLDivElement,getProgress:()=>number){
   ctx.restore();screenTex.needsUpdate=true;
  }
  const reduced=window.matchMedia('(prefers-reduced-motion: reduce)');let w=0,h=0;
- const resize=()=>{w=host.clientWidth;h=host.clientHeight;renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix();};const observer=new ResizeObserver(resize);observer.observe(host);resize();
+ let dirty=true;
+ const resize=()=>{
+  const width=host.clientWidth,height=host.clientHeight;
+  if(!width||!height||(width===w&&height===h))return;
+  w=width;h=height;renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix();
+  for(let i=0;i<3;i++){
+   drawScreen(i,w/h);
+   const canvas=pages[i].image as HTMLCanvasElement;
+   canvas.getContext('2d')!.drawImage(screenCanvas,0,0);
+   pages[i].needsUpdate=true;
+  }
+  displayMaterial.uniforms.crop.value.set(Math.min(1,(w/h)/1.6),Math.min(1,1.6/(w/h)));
+  dirty=true;
+ };const observer=new ResizeObserver(resize);observer.observe(host);resize();
  let current=0,frame=0,visible=true;const visibility=new IntersectionObserver(e=>{visible=e[0].isIntersecting});visibility.observe(host);
  const screenCenter=new THREE.Vector3();
  const screenNormal=new THREE.Vector3();
@@ -146,12 +186,20 @@ export function createScene(host:HTMLDivElement,getProgress:()=>number){
  let smoothPage=0;
  let previousTime=performance.now();
  let pageInitialized=false;
+ let lastProgress=-1;
+ let lastReduced=reduced.matches;
+ const housing:THREE.Mesh[]=[];
+ model.traverse(object=>{if(object instanceof THREE.Mesh&&object!==screen)housing.push(object);});
+ let wasFullscreen=false;
  function animate(){
   const now=performance.now();
   const elapsed=Math.min((now-previousTime)/1000,.05);
   previousTime=now;
   frame=requestAnimationFrame(animate);if(!visible||document.hidden||!w||!h)return;
   const p=getProgress();
+  const target=macbookTimeline(p).page;
+  if(!dirty&&p===lastProgress&&lastReduced===reduced.matches&&Math.abs(smoothPage-target)<.0001)return;
+  lastProgress=p;lastReduced=reduced.matches;dirty=false;
   // No scroll interception or time-based camera lag: forward and backward
   // scrolling always use exactly the same position on the timeline.
   current=p;
@@ -180,9 +228,11 @@ export function createScene(host:HTMLDivElement,getProgress:()=>number){
   if(!pageInitialized||reduced.matches){smoothPage=page;pageInitialized=true;}
   else smoothPage=THREE.MathUtils.damp(smoothPage,page,10,elapsed);
   if(Math.abs(smoothPage-page)<.0001)smoothPage=page;
-  drawScreen(smoothPage,aspect);
+  displayMaterial.uniforms.page.value=smoothPage;
+  const fullscreen=amount>=.9999;
+  if(fullscreen!==wasFullscreen){housing.forEach(mesh=>{mesh.visible=!fullscreen;});shadow.visible=!fullscreen;wasFullscreen=fullscreen;}
   renderer.render(scene,camera);
  }
  animate();
- return()=>{cancelAnimationFrame(frame);observer.disconnect();visibility.disconnect();scene.traverse(obj=>{if(obj instanceof THREE.Mesh){obj.geometry.dispose();const mats=Array.isArray(obj.material)?obj.material:[obj.material];mats.forEach(m=>m.dispose())}});[screenTex,legendTex,logoTex,shadowTex,grain].forEach(t=>t.dispose());env.dispose();renderer.dispose();renderer.domElement.remove();};
+ return()=>{cancelAnimationFrame(frame);observer.disconnect();visibility.disconnect();scene.traverse(obj=>{if(obj instanceof THREE.Mesh){obj.geometry.dispose();const mats=Array.isArray(obj.material)?obj.material:[obj.material];mats.forEach(m=>m.dispose())}});[screenTex,legendTex,logoTex,shadowTex,grain,...pages].forEach(t=>t.dispose());env.dispose();renderer.dispose();renderer.domElement.remove();};
 }
